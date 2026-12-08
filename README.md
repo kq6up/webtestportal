@@ -22,6 +22,9 @@ GoGuardian and other filters that only allow standard ports.
 - The admin scores page is sorted by last name, shows who is still in
   progress, refreshes every 30 seconds, and has a CSV download and a
   per-student Reset button.
+- A live answer grid (students down the side, question numbers across the
+  top) turns each square green or red as students answer, so you can spot
+  unusual patterns while the test is still running.
 - The page source never reveals the correct answer; grading happens on the
   server.
 
@@ -103,7 +106,14 @@ apachectl -t && apachectl -k stop; sleep 2; apachectl -k start
    code in large type so you can project it.
 4. Watch the scores page as students work. Use *Close session* when the
    period ends so nobody else can sign in with that code.
-5. *Download scores (CSV)* for your gradebook. *Reset* deletes one
+5. Click *Live answer grid* on the scores page for a spreadsheet-style view:
+   one row per student (sorted by last name) and one column per question
+   number from your CSV. A square is green when the student's current
+   answer is correct, red when it is wrong, and gray until they answer it.
+   Because every student's test is shuffled, squares fill in out of order.
+   The row shows answered/correct counts, the bottom row shows the percent
+   correct per question, and the page refreshes every 10 seconds.
+6. *Download scores (CSV)* for your gradebook. *Reset* deletes one
    student's attempt so they can take it again.
 
 Create a separate session for each period so each class gets its own code
@@ -152,14 +162,15 @@ database (handy for testing).
 
 ## Updating the program
 
-After changing `testapp.c`:
+After changing `testapp.c`, as root:
 
 ```sh
-make
-install -m 755 testapp.cgi /srv/httpd/cgi-bin/testapp.cgi
+make install
 ```
 
-No Apache restart is needed for program updates. The database schema is
+This swaps the program in with an atomic rename, so it is safe to do even
+while a class is taking a test. No Apache restart is needed for program
+updates. The database schema is
 created automatically and existing data is kept.
 
 ## Data and backups

@@ -55,6 +55,7 @@ static const char *dbpath = DEFAULT_DB;
 static const char *base = "";
 static int cgi_mode = 0;
 static int is_https = 0;
+static int wide_main = 0; /* full-width layout (live grid) */
 static char admin_csrf[65];
 
 #define NORETURN __attribute__((noreturn))
@@ -584,7 +585,21 @@ static const char CSS[] =
     ".actions button{margin-top:0}"
     ".row{display:flex;gap:14px;flex-wrap:wrap}.row>div{flex:1;min-width:200px}"
     ".correct{color:#1d5e31;font-weight:600}ol.opts{margin:4px 0 0;padding-left:1.4em}"
-    ".open{color:#1d5e31;font-weight:600}.closed{color:#8a1c14;font-weight:600}";
+    ".open{color:#1d5e31;font-weight:600}.closed{color:#8a1c14;font-weight:600}"
+    /* live answer grid */
+    "main.wide{max-width:none}"
+    ".gridwrap{overflow:auto;max-height:78vh;border:1px solid #dde1e7;border-radius:8px;background:#fff}"
+    "table.grid{border-collapse:separate;border-spacing:0;width:auto;border:0;font-size:.85em}"
+    "table.grid th,table.grid td{border:0;border-bottom:1px solid #e3e6eb;border-right:1px solid #eef0f3;padding:3px 6px;text-align:center;white-space:nowrap}"
+    "table.grid thead th{position:sticky;top:0;background:#eef1f5;z-index:2}"
+    "table.grid .nm{position:sticky;left:0;background:#fff;text-align:left;z-index:1}"
+    "table.grid thead .nm,table.grid tfoot .nm{background:#eef1f5;z-index:3}"
+    "table.grid th.qn{min-width:22px;padding:3px 2px;font-size:.85em}"
+    "table.grid td.q{min-width:22px;height:22px;padding:0 2px;font-size:.8em;color:#fff;font-weight:700}"
+    "table.grid td.ok{background:#2e9e4f}table.grid td.no{background:#d93a3a}table.grid td.na{background:#f6f7f9}"
+    "table.grid tfoot td,table.grid tfoot th{position:sticky;bottom:0;background:#eef1f5;font-size:.78em;color:#5a6475}"
+    "table.grid td.st{font-size:.85em;color:#5a6475}table.grid tr.done th.nm{color:#5a6475;font-weight:400}"
+    ".legend span{display:inline-block;width:14px;height:14px;border-radius:3px;vertical-align:-2px;margin:0 4px 0 10px}";
 
 static void page_begin(sb *b, const char *title, int refresh)
 {
@@ -595,7 +610,7 @@ static void page_begin(sb *b, const char *title, int refresh)
     sb_html(b, title);
     sb_puts(b, "</title><style>");
     sb_puts(b, CSS);
-    sb_puts(b, "</style></head><body><main>");
+    sb_puts(b, wide_main ? "</style></head><body><main class=\"wide\">" : "</style></head><body><main>");
 }
 static void page_end(sb *b)
 {
@@ -1312,6 +1327,9 @@ static void admin_session(long long id)
     sb_printf(&b, "<input type=\"hidden\" name=\"id\" value=\"%lld\"><button class=\"sec\" type=\"submit\">%s</button></form>",
               id, open ? "Close session" : "Reopen session");
     sb_puts(&b, "<a href=\"");
+    href(&b, "/admin/live");
+    sb_printf(&b, "?id=%lld\"><strong>Live answer grid</strong></a>", id);
+    sb_puts(&b, "<a href=\"");
     href(&b, "/admin/export");
     sb_printf(&b, "?id=%lld\">Download scores (CSV)</a>", id);
     sb_puts(&b, "<form class=\"inline\" method=\"post\" action=\"");
@@ -1331,6 +1349,127 @@ static void admin_session(long long id)
         sb_puts(&b, "</table>");
     } else {
         sb_puts(&b, "<p class=\"muted\">No students have signed in yet.</p>");
+    }
+    page_end(&b);
+    send_html(200, &b);
+}
+
+/* Live answer grid: one row per student (by last name), one column per question
+ * number from the CSV. Green = current answer correct, red = wrong, gray = unanswered. */
+#define LIVE_REFRESH 10
+typedef struct { long long id; char *last, *first; int submitted, answered, correct; } live_row;
+
+static void admin_live(long long id) NORETURN;
+static void admin_live(long long id)
+{
+    sqlite3_stmt *s = prep("SELECT s.code, s.label, s.test_id, t.name FROM sessions s JOIN tests t ON t.id = s.test_id"
+                           " WHERE s.id = ?");
+    BI(s, 1, id);
+    if (sqlite3_step(s) != SQLITE_ROW) msg_page(404, "Not found", "No such class session.", "/admin", "Teacher admin");
+    char *code = col_dup(s, 0), *label = col_dup(s, 1), *tname = col_dup(s, 3);
+    long long tid = CI(s, 2);
+    sqlite3_finalize(s);
+
+    s = prep("SELECT COALESCE(MAX(seq), 0) FROM questions WHERE test_id = ?");
+    BI(s, 1, tid);
+    int nq = sqlite3_step(s) == SQLITE_ROW ? (int)CI(s, 0) : 0;
+    sqlite3_finalize(s);
+
+    live_row *st = NULL;
+    int ns = 0, cap = 0;
+    s = prep("SELECT id, last, first, submitted IS NOT NULL FROM attempts WHERE session_id = ?"
+             " ORDER BY last COLLATE NOCASE, first COLLATE NOCASE, id");
+    BI(s, 1, id);
+    while (sqlite3_step(s) == SQLITE_ROW) {
+        if (ns == cap) {
+            cap = cap ? cap * 2 : 64;
+            st = realloc(st, (size_t)cap * sizeof *st);
+            if (!st) die("out of memory");
+        }
+        st[ns].id = CI(s, 0);
+        st[ns].last = col_dup(s, 1);
+        st[ns].first = col_dup(s, 2);
+        st[ns].submitted = (int)CI(s, 3);
+        st[ns].answered = st[ns].correct = 0;
+        ns++;
+    }
+    sqlite3_finalize(s);
+
+    /* grid[r * nq + (seq-1)]: 0 unanswered, 1 correct, 2 wrong */
+    unsigned char *grid = calloc((size_t)ns * (size_t)(nq > 0 ? nq : 1), 1);
+    int *qans = calloc((size_t)(nq > 0 ? nq : 1), sizeof *qans), *qok = calloc((size_t)(nq > 0 ? nq : 1), sizeof *qok);
+    if (!grid || !qans || !qok) die("out of memory");
+    s = prep("SELECT an.attempt_id, q.seq, an.choice FROM answers an"
+             " JOIN attempts a ON a.id = an.attempt_id JOIN questions q ON q.id = an.question_id"
+             " WHERE a.session_id = ? AND an.choice IS NOT NULL");
+    BI(s, 1, id);
+    while (sqlite3_step(s) == SQLITE_ROW) {
+        long long aid = CI(s, 0), seq = CI(s, 1);
+        int ok = CI(s, 2) == 0, r;
+        if (seq < 1 || seq > nq) continue;
+        for (r = 0; r < ns && st[r].id != aid; r++) ;
+        if (r == ns) continue;
+        grid[(size_t)r * nq + (size_t)(seq - 1)] = ok ? 1 : 2;
+        st[r].answered++;
+        qans[seq - 1]++;
+        if (ok) { st[r].correct++; qok[seq - 1]++; }
+    }
+    sqlite3_finalize(s);
+
+    sb b = {0};
+    char tbuf[32];
+    time_t now = time(NULL);
+    struct tm tm;
+    localtime_r(&now, &tm);
+    strftime(tbuf, sizeof tbuf, "%I:%M:%S %p", &tm);
+
+    wide_main = 1;
+    page_begin(&b, label, LIVE_REFRESH);
+    admin_bar(&b);
+    sb_puts(&b, "<h1>Live answers &middot; ");
+    sb_html(&b, label);
+    sb_puts(&b, "</h1><p>");
+    sb_puts(&b, "<a href=\"");
+    href(&b, "/admin/session");
+    sb_printf(&b, "?id=%lld\">&larr; Scores page</a> &middot; code <span class=\"mono\">", id);
+    sb_html(&b, code);
+    sb_puts(&b, "</span> &middot; ");
+    sb_html(&b, tname);
+    sb_printf(&b, " &middot; <span class=\"muted\">updated %s, refreshes every %d seconds</span></p>", tbuf, LIVE_REFRESH);
+    sb_puts(&b, "<p class=\"muted legend\">Columns are question numbers from your CSV; each student answers them in a "
+                "shuffled order. <span style=\"background:#2e9e4f\"></span>correct <span style=\"background:#d93a3a\">"
+                "</span>wrong <span style=\"background:#f6f7f9;border:1px solid #dde1e7\"></span>not answered yet</p>");
+
+    if (!ns) {
+        sb_puts(&b, "<p class=\"muted\">No students have signed in yet.</p>");
+    } else {
+        sb_puts(&b, "<div class=\"gridwrap\"><table class=\"grid\"><thead><tr><th class=\"nm\">Student</th>"
+                    "<th>Status</th><th>Answered</th><th>Correct</th>");
+        for (int q = 1; q <= nq; q++) sb_printf(&b, "<th class=\"qn\">%d</th>", q);
+        sb_puts(&b, "</tr></thead><tbody>");
+        for (int r = 0; r < ns; r++) {
+            sb_printf(&b, "<tr%s><th class=\"nm\">", st[r].submitted ? " class=\"done\"" : "");
+            sb_html(&b, st[r].last);
+            sb_puts(&b, ", ");
+            sb_html(&b, st[r].first);
+            sb_printf(&b, "</th><td class=\"st\">%s</td><td class=\"num\">%d/%d</td><td class=\"num\">%d",
+                      st[r].submitted ? "Submitted" : "Working", st[r].answered, nq, st[r].correct);
+            if (st[r].answered) sb_printf(&b, " <span class=\"muted\">(%d%%)</span>", pct(st[r].correct, st[r].answered));
+            sb_puts(&b, "</td>");
+            for (int q = 0; q < nq; q++) {
+                unsigned char g = grid[(size_t)r * nq + (size_t)q];
+                if (g == 1) sb_printf(&b, "<td class=\"q ok\" title=\"Q%d correct\">&#10003;</td>", q + 1);
+                else if (g == 2) sb_printf(&b, "<td class=\"q no\" title=\"Q%d wrong\">&#10007;</td>", q + 1);
+                else sb_puts(&b, "<td class=\"q na\"></td>");
+            }
+            sb_puts(&b, "</tr>");
+        }
+        sb_puts(&b, "</tbody><tfoot><tr><th class=\"nm\">% correct</th><td></td><td></td><td></td>");
+        for (int q = 0; q < nq; q++) {
+            if (qans[q]) sb_printf(&b, "<td title=\"Q%d: %d of %d correct\">%d</td>", q + 1, qok[q], qans[q], pct(qok[q], qans[q]));
+            else sb_puts(&b, "<td></td>");
+        }
+        sb_puts(&b, "</tr></tfoot></table></div>");
     }
     page_end(&b);
     send_html(200, &b);
@@ -1830,6 +1969,7 @@ int main(int argc, char **argv)
             long id = 0;
             to_long(kv_get(&Q, "id"), &id);
             if (!strcmp(path, "/admin/session")) admin_session(id);
+            if (!strcmp(path, "/admin/live")) admin_live(id);
             if (!strcmp(path, "/admin/test")) admin_test(id, &Q);
             if (!strcmp(path, "/admin/export")) admin_export(id);
         }
